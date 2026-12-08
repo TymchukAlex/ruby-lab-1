@@ -1,0 +1,118 @@
+name: ruby-sync-lab18
+x-topic-partitions: &topic-partitions "3"
+x-consumer-group: &consumer-group ruby-products-mongo-v18
+
+x-worker: &worker
+  build:
+    context: .
+    target: worker
+  restart: on-failure
+  environment:
+    POSTGRES_DSN: postgresql://lab:lab@postgres:5432/sync_lab
+    KAFKA_BOOTSTRAP: kafka:29092
+    KAFKA_TOPIC: products-v18
+    KAFKA_CONSUMER_GROUP: *consumer-group
+    MONGO_URL: mongodb://mongo:27017/sync_lab
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: lab
+      POSTGRES_DB: sync_lab
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U lab -d sync_lab"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  kafka:
+    image: apache/kafka:4.1.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  kafka-init:
+    image: apache/kafka:4.1.2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/opt/kafka/bin/kafka-topics.sh"]
+    command: ["--bootstrap-server", "kafka:29092", "--create", "--if-not-exists", "--topic", "products-v18", "--partitions", *topic-partitions, "--replication-factor", "1"]
+
+  mongo:
+    image: mongo:8.0
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ping: 1}).ok"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  producer:
+    <<: *worker
+    command: ["bundle", "exec", "ruby", "producer.rb"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  consumer:
+    <<: *worker
+    command: ["bundle", "exec", "ruby", "consumer.rb"]
+    depends_on:
+      mongo:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  api:
+    build:
+      context: .
+      target: api
+    environment:
+      POSTGRES_DSN: postgresql://lab:lab@postgres:5432/sync_lab
+      MONGO_URL: mongodb://mongo:27017/sync_lab
+      KAFKA_BOOTSTRAP: kafka:29092
+      KAFKA_TOPIC: products-v18
+      KAFKA_PARTITIONS: *topic-partitions
+      KAFKA_CONSUMER_GROUP: *consumer-group
+    ports:
+      - "127.0.0.1:18082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+volumes:
+  postgres-data:
+  kafka-data:
+  mongo-data:
